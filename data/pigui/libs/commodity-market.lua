@@ -22,6 +22,10 @@ local l = Lang.GetResource("ui-core")
 local Vector2 = _G.Vector2
 local Color = _G.Color
 
+-- station trade fee; the sign keeps it against the player for negative prices too
+local function buyFee(price) return price * (1.0 + math.sign(price) * Economy.TradeFeeSplit * 0.01) end
+local function sellFee(price) return price * (1.0 - math.sign(price) * Economy.TradeFeeSplit * 0.01) end
+
 local baseWidgetSizes = {
 	rescaleVector = Vector2(1, 1),
 	buySellSize = Vector2(160, 36),
@@ -122,9 +126,9 @@ function CommodityMarketWidget.New(id, title, config)
 			ui.nextColumn()
 
 			ui.dummy(vZero)
-			config.columnText(Format.Money(config.getBuyPrice(self, item)), "RIGHT")
+			config.columnText(Format.Money(config.getBuyCost(self, item, 1)), "RIGHT")
 			ui.dummy(vZero)
-			config.columnText(Format.Money(config.getSellPrice(self, item)), "RIGHT")
+			config.columnText(Format.Money(config.getSellCost(self, item, 1)), "RIGHT")
 			ui.dummy(vZero)
 			config.columnText(config.getStock(self, item), "RIGHT")
 			ui.dummy(vZero)
@@ -142,17 +146,19 @@ function CommodityMarketWidget.New(id, title, config)
         return self.station:GetCommodityStock(commodity)
     end
 
-    -- what do we charge for this item if we are buying
-    config.getBuyPrice = config.getBuyPrice or function (self, commodity)
-		local price = self.station:GetCommodityPrice(commodity)
-		return price * (1.0 + math.sign(price) * Economy.TradeFeeSplit * 0.01)
-    end
+	-- total for a batch; custom markets keep a flat unit price, the station market
+	-- prices each unit as the trade moves its stock
+	config.getBuyCost = config.getBuyPrice and function (self, commodity, amount)
+		return self.funcs.getBuyPrice(self, commodity) * amount
+	end or function (self, commodity, amount)
+		return buyFee(self.station:GetCommodityTradeCost(commodity, -amount))
+	end
 
-    -- what do we get for this item if we are selling
-    config.getSellPrice = config.getSellPrice or function (self, commodity)
-        local price = self.station:GetCommodityPrice(commodity)
-		return price * (1.0 - math.sign(price) * Economy.TradeFeeSplit * 0.01)
-    end
+	config.getSellCost = config.getSellPrice and function (self, commodity, amount)
+		return self.funcs.getSellPrice(self, commodity) * amount
+	end or function (self, commodity, amount)
+		return sellFee(self.station:GetCommodityTradeCost(commodity, amount))
+	end
 
 	config.onClickBuy = config.onClickBuy or function(self, commodity) return true end
 	config.onClickSell = config.onClickSell or function(self, commodity) return true end
@@ -205,6 +211,8 @@ function CommodityMarketWidget.New(id, title, config)
 	self.funcs.getStock = config.getStock
 	self.funcs.getBuyPrice = config.getBuyPrice
 	self.funcs.getSellPrice = config.getSellPrice
+	self.funcs.getBuyCost = config.getBuyCost
+	self.funcs.getSellCost = config.getSellCost
 	self.funcs.onClickBuy = config.onClickBuy
 	self.funcs.onClickSell = config.onClickSell
 	self.funcs.bought = config.bought
@@ -228,9 +236,6 @@ function CommodityMarketWidget:ChangeTradeAmount(delta)
 		return
 	end
 
-	--get price of commodity after applying local effects of import/export modifiers
-	local price = 0
-
 	--do you have any money?
 	local playerCash = PlayerState.GetMoney()
 
@@ -238,7 +243,6 @@ function CommodityMarketWidget:ChangeTradeAmount(delta)
 	local stock
 
 	if self.tradeModeBuy then
-		price = self.funcs.getBuyPrice(self, self.selectedItem)
 		stock = self.funcs.getStock(self, self.selectedItem)
 
 		if stock == 0 then
@@ -247,13 +251,12 @@ function CommodityMarketWidget:ChangeTradeAmount(delta)
 			return
 		end
 
-		if price > playerCash then
+		if self.funcs.getBuyCost(self, self.selectedItem, 1) > playerCash then
 			self.tradeText = l.INSUFFICIENT_FUNDS
 			self.tradeTextColor = textColorWarning
 			return
 		end
 	else
-		price = self.funcs.getSellPrice(self, self.selectedItem)
 		stock = self.cargoMgr:CountCommodity(self.selectedItem)
 	end
 
@@ -261,8 +264,9 @@ function CommodityMarketWidget:ChangeTradeAmount(delta)
 	--we dont trade in negative quantities
 	local wantamount = math.clamp(self.tradeAmount + delta, 0, stock)
 
-	--how much would the desired amount of merchandise cost?
-	local tradecost = wantamount * price
+	--how much would a given amount of merchandise cost?
+	local getCost = self.tradeModeBuy and self.funcs.getBuyCost or self.funcs.getSellCost
+	local function cost(amount) return getCost(self, self.selectedItem, amount) end
 
 	--another empty initialized
 	self.tradeText = ''
@@ -270,18 +274,24 @@ function CommodityMarketWidget:ChangeTradeAmount(delta)
 		-- TODO: use a volume-based metric rather than a mass-based metric
 		local playerfreecargo = self.cargoMgr:GetFreeSpace()
 
-		if tradecost > playerCash then
-			wantamount =  math.min(wantamount, math.floor(playerCash / price))
-		end
-
 		local tradecargo = (self.selectedItem.mass or 1) * wantamount
 		if playerfreecargo < tradecargo then
 			wantamount = math.min(wantamount, math.floor(playerfreecargo / self.selectedItem.mass))
 		end
+
+		--unit prices grow along the batch, so search for the largest affordable amount
+		if cost(wantamount) > playerCash then
+			local lo, hi = 0, wantamount
+			while hi - lo > 1 do
+				local mid = math.floor((lo + hi) / 2)
+				if cost(mid) > playerCash then hi = mid else lo = mid end
+			end
+			wantamount = lo
+		end
 		self.tradeText = l.MARKET_BUYLINE
 	else --mode = sell
 		--if market price is negative make sure player wont go below zero credits after the deal
-		if (playerCash + tradecost) < 0 then
+		if (playerCash + cost(wantamount)) < 0 then
 			wantamount = self.tradeAmount --kludge, ignore the delta unless player has finances to cover the deal
 			--if player starts at 0 quantity, presses +100 to "sell" radioactives but only has
 			--enough credits to sell 5, this kludge will ignore the +100 completely
@@ -294,7 +304,7 @@ function CommodityMarketWidget:ChangeTradeAmount(delta)
 	self.tradeAmount = wantamount
 
 	--current cost of market order if user confirms the deal
-	tradecost = self.tradeAmount * price
+	local tradecost = cost(self.tradeAmount)
 
 	--its possible to get to this line without tradetext being initialized unless done 30 rows up
 	self.tradeText = string.interp(self.tradeText,{ amount = string.format("%d", self.tradeAmount), price = Format.Money(tradecost)})
@@ -303,10 +313,9 @@ end
 
 --player clicked confirm purchase button
 function CommodityMarketWidget:DoBuy()
-	local price = self.funcs.getBuyPrice(self, self.selectedItem)
 	local stock = self.funcs.getStock(self, self.selectedItem)
 	local playerfreecargo = self.cargoMgr:GetFreeSpace()
-	local orderAmount = price * self.tradeAmount
+	local orderAmount = self.funcs.getBuyCost(self, self.selectedItem, self.tradeAmount)
 
 	--check cash (should never happen since trade amount buttons wont let it happen)
 	if orderAmount > PlayerState.GetMoney() then
@@ -350,9 +359,8 @@ end
 
 --player clicked the confirm sale button
 function CommodityMarketWidget:DoSell()
-	local price = self.funcs.getSellPrice(self, self.selectedItem)
 	--if commodity price is negative (radioactives, garbage), player needs to have enough cash
-	local orderamount = price * self.tradeAmount
+	local orderamount = self.funcs.getSellCost(self, self.selectedItem, self.tradeAmount)
 
 	-- user validation code
 	if not self.funcs.onClickSell(self, self.selectedItem) then

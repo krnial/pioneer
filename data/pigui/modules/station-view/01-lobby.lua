@@ -95,10 +95,15 @@ local requestLaunch = function (station)
 	end
 end
 
+-- average price per ton of this batch; a flat price lets a big refuel and sell-back turn a profit
+local function batchPrice(station, item, mass)
+	local n = math.max(1, math.ceil(math.abs(mass)))
+	return station:GetCommodityTradeCost(item, mass > 0 and -n or n) / n
+end
+
 local refuelInternalTank = function (delta)
 	local station = Game.player:GetDockedWith()
 	local stock = station:GetCommodityStock(Commodities.hydrogen)
-	local price = station:GetCommodityPrice(Commodities.hydrogen)
 
 	if delta > 0 then
 		if stock == 0 then
@@ -114,6 +119,7 @@ local refuelInternalTank = function (delta)
 
 	local fuel = Game.player.fuel + delta
 	local mass = shipDef.fuelTankMass/100 * delta
+	local price = batchPrice(station, Commodities.hydrogen, mass)
 	local total = price * mass
 
 	if total > PlayerState.GetMoney() then
@@ -124,11 +130,11 @@ local refuelInternalTank = function (delta)
 
 	if stock < mass then
 		mass = stock
-		total = price * mass
 		fuel = Game.player.fuel + mass * 100 / shipDef.fuelTankMass
 	end
 
-	PlayerState.AddMoney(-total)
+	-- reprice the clamped batch; a smaller batch never costs more per ton
+	PlayerState.AddMoney(-batchPrice(station, Commodities.hydrogen, mass) * mass)
 	local commodityChangeAmount = mass < 0 and math.floor(mass) or math.ceil(mass)
 	station:AddCommodityStock(Commodities.hydrogen, -commodityChangeAmount)
 	Game.player:SetFuelPercent(fuel)
@@ -138,7 +144,6 @@ local refuelHyperdrive = function (mass)
 	assert(hyperdrive)
 	local station = assert(Game.player:GetDockedWith())
 	local stock = station:GetCommodityStock(hyperdrive_fuel)
-	local price = station:GetCommodityPrice(hyperdrive_fuel)
 
 	if mass > 0 then
 		if stock == 0 then
@@ -149,10 +154,11 @@ local refuelHyperdrive = function (mass)
 	end
 
 	mass = math.clamp(mass, -hyperdrive.storedFuel, hyperdrive:GetMaxFuel() - hyperdrive.storedFuel)
+	local price = batchPrice(station, hyperdrive_fuel, mass)
 
 	-- Can't buy any more than the station has in stock or we have money for
 	mass = math.min(mass, math.min(stock, PlayerState.GetMoney() / price))
-	PlayerState.AddMoney(-price * mass)
+	PlayerState.AddMoney(-batchPrice(station, hyperdrive_fuel, mass) * mass)
 
 	hyperdrive:SetFuel(Game.player, hyperdrive.storedFuel + mass)
 	station:AddCommodityStock(hyperdrive_fuel, -math.round(mass))
@@ -174,8 +180,9 @@ local function lobbyMenu()
 
 	-- internal tank refill costs
 	ui.withFont(pionillium.body, function()
-		ui.text(Format.Money(station:GetCommodityPrice(Commodities.hydrogen)) .. "/t")
-		ui.text(Format.Money(station:GetCommodityPrice(Commodities.hydrogen) * shipDef.fuelTankMass/100 * Game.player.fuel))
+		local unitPrice = batchPrice(station, Commodities.hydrogen, 1)
+		ui.text(Format.Money(unitPrice) .. "/t")
+		ui.text(Format.Money(unitPrice * shipDef.fuelTankMass/100 * Game.player.fuel))
 	end)
 	ui.nextColumn()
 
@@ -210,8 +217,9 @@ local function lobbyMenu()
 
 	-- hyperspace fuel prices
 	ui.withFont(pionillium.body, function()
-		ui.text(Format.Money(station:GetCommodityPrice(hyperdrive_fuel)) .. "/t")
-		ui.text(Format.Money(station:GetCommodityPrice(hyperdrive_fuel) * stored_hyperfuel))
+		local unitPrice = batchPrice(station, hyperdrive_fuel, 1)
+		ui.text(Format.Money(unitPrice) .. "/t")
+		ui.text(Format.Money(unitPrice * stored_hyperfuel))
 	end)
 	ui.nextColumn()
 

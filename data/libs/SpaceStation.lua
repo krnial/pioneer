@@ -225,6 +225,14 @@ function SpaceStation:GetCommodityMarket()
 	return marketCache[self.path]
 end
 
+---@param itemType CommodityType
+---@param market table
+---@param alteration number system-wide price alteration for this commodity
+local function marketPrice(itemType, path, market, alteration)
+	local pricemod = Economy.GetCommodityPriceMod(path, itemType.name, market) + alteration
+	return Economy.GetMarketPrice(itemType.price, pricemod)
+end
+
 --
 -- Method: GetCommodityPrice
 --
@@ -251,11 +259,63 @@ function SpaceStation:GetCommodityPrice(itemType)
 	local price = commodityPrice[self][itemType.name]
 	if price then return price end
 
-	-- determine the commodity price modifier for the current market conditions
-	local pricemod = Economy.GetCommodityPriceMod(self.path, itemType.name, self:GetCommodityMarket())
-	pricemod = pricemod + Game.system:GetCommodityBasePriceAlterations(itemType.name)
+	local alteration = Game.system:GetCommodityBasePriceAlterations(itemType.name)
+	return marketPrice(itemType, self.path, self:GetCommodityMarket(), alteration)
+end
 
-	return Economy.GetMarketPrice(itemType.price, pricemod)
+--
+-- Method: GetCommodityTradeCost
+--
+-- Get the total price of trading a batch of a commodity at this station.
+-- Each unit pays the worse for the player of the prices before and after it
+-- changes hands, so buying and then selling back the same batch never makes a profit.
+--
+-- > cost = station:GetCommodityTradeCost(itemType, amount)
+--
+-- Parameters:
+--
+--   itemType - the <CommodityType> of the commodity item in question
+--
+--   amount - change of the station stock: negative when the player buys,
+--            positive when the player sells
+--
+-- Returns:
+--
+--   cost - the total price of all units in the batch
+--
+---@param itemType CommodityType
+---@param amount integer
+---@return number cost
+function SpaceStation:GetCommodityTradeCost(itemType, amount)
+	assert(self:exists())
+	local id = itemType.name
+	local count = math.abs(amount)
+
+	-- a price fixed by an event does not move with the stock
+	local price = commodityPrice[self][id]
+	if price then return price * count end
+
+	-- engine calls stay out of the per-unit loop
+	local path = self.path
+	local market = self:GetCommodityMarket()
+	local alteration = Game.system:GetCommodityBasePriceAlterations(id)
+	local history = market.history
+	local saved = history[id]
+	local step = amount < 0 and -1 or 1
+	local cost = 0
+
+	-- each unit pays the worse of the prices before and after it, so a round trip
+	-- loses money even where the price does not fall as supply grows (negative prices)
+	local prev = marketPrice(itemType, path, market, alteration)
+	for _ = 1, count do
+		history[id] = (history[id] or 0) + step
+		local price = marketPrice(itemType, path, market, alteration)
+		cost = cost + (step < 0 and math.max(prev, price) or math.min(prev, price))
+		prev = price
+	end
+
+	history[id] = saved
+	return cost
 end
 
 --

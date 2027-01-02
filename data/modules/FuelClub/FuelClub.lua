@@ -129,6 +129,12 @@ onChat = function (form, ref, option)
 			[Commodities.radioactives] = 0.0    -- Radioactives go free
 		}
 
+		-- fix the club prices on first visit; a live station price lets a member
+		-- pump it with station trades and sell to the club high, buy back low
+		for commodity in pairs(saleables) do
+			ad.price[commodity.name] = ad.price[commodity.name] or ad.station:GetCommodityPrice(commodity)
+		end
+
 		-- members get the trader interface
 		form:SetMessage(string.interp(ad.flavour.member_intro, {radioactives=Commodities.radioactives:GetName()}))
 		form:AddGoodsTrader({
@@ -152,10 +158,10 @@ onChat = function (form, ref, option)
 				return cur
 			end,
 			getBuyPrice = function (market, commodity)
-				return ad.station:GetCommodityPrice(commodity) * saleables[commodity]
+				return ad.price[commodity.name] * saleables[commodity]
 			end,
 			getSellPrice = function (market, commodity)
-				return ad.station:GetCommodityPrice(commodity) * saleables[commodity]
+				return ad.price[commodity.name] * saleables[commodity]
 			end,
 			-- Next two functions: If your membership is nearly up, you'd better
 			-- trade quickly, because we do check!
